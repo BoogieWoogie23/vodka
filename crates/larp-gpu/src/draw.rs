@@ -688,6 +688,9 @@ pub(crate) struct State {
     /// 1-entry MRU host command signature for `execute_indirect`, avoiding
     /// 3x thread-local `RefCell` scans per indirect draw.
     last_sig: (u32, u32, Option<CachedSig>),
+    /// `LARP_MESH_DRAIN`: the host list and its dispatches since the last
+    /// drain (`crate::meshdrain`).
+    mesh_drained: (u64, u32),
     /// The list ran and its dynamic slots were given back.
     tables_gone: bool,
     /// The blocks the list handed out to the title (`list.rs`,
@@ -4297,6 +4300,7 @@ impl State {
             place_slab,
             last_staged_heap,
             last_sig,
+            mesh_drained,
             tables_gone,
             upload_blocks,
             part,
@@ -4400,6 +4404,7 @@ impl State {
         place_slab.clear();
         *last_staged_heap = (0, false);
         *last_sig = (0, 0, None);
+        *mesh_drained = (0, 0);
         *tables_gone = false;
         upload_blocks.reuse();
         *part = 0;
@@ -7642,6 +7647,14 @@ impl State {
             let recorded = self.record_before(list, false, || format!("mesh {x}"));
             list.note_gpu_work();
             list.bump_indirect_epoch();
+            // `LARP_MESH_DRAIN`: a listed program's dispatches have the pipe
+            // drained between them.
+            if crate::meshdrain::on()
+                && let Some(p) = crate::pipeline::peek_host_pipeline(self.pipeline as This)
+            {
+                let hashes = p.stages.iter().map(|s| s.shader.hash.as_str());
+                crate::meshdrain::before(list, &mut self.mesh_drained, hashes);
+            }
             // SAFETY: an open list with everything set. List7 inherits DispatchMesh.
             unsafe { list.list7.DispatchMesh(x, 1, 1) };
             #[cfg(feature = "diagnostics")]
@@ -11079,6 +11092,12 @@ impl State {
             }
             self.sent.forget(true, param);
         } else {
+            // `LARP_MESH_DRAIN`: the pipe drained between a listed program's
+            // executions too.
+            if exec_kind == MESH && crate::meshdrain::on() {
+                let hashes = p.stages.iter().map(|s| s.shader.hash.as_str());
+                crate::meshdrain::before_indirect(list, &mut self.mesh_drained, hashes, max);
+            }
             unsafe {
                 list.list.ExecuteIndirect(
                     signature,
