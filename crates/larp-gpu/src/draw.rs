@@ -7635,6 +7635,18 @@ impl State {
         self.trace("mesh", x, 0);
         let ran = self.prepare_for(list, true).is_some();
         if ran {
+            // `LARP_MESH_DRAIN`: a listed program's dispatches have the pipe
+            // drained between them.
+            // Before the program's marker, so that a report of a stop finds the
+            // marker right before the dispatch.
+            if crate::meshdrain::on()
+                && let Some(p) = crate::pipeline::peek_host_pipeline(self.pipeline as This)
+            {
+                let hashes = p.stages.iter().map(|s| s.shader.hash.as_str());
+                // Barriers kept back would otherwise land behind the marker.
+                list.flush_pending_barriers();
+                crate::meshdrain::before(list, &mut self.mesh_drained, hashes);
+            }
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("mesh {x}"), false));
             #[cfg(not(feature = "diagnostics"))]
@@ -7647,14 +7659,6 @@ impl State {
             let recorded = self.record_before(list, false, || format!("mesh {x}"));
             list.note_gpu_work();
             list.bump_indirect_epoch();
-            // `LARP_MESH_DRAIN`: a listed program's dispatches have the pipe
-            // drained between them.
-            if crate::meshdrain::on()
-                && let Some(p) = crate::pipeline::peek_host_pipeline(self.pipeline as This)
-            {
-                let hashes = p.stages.iter().map(|s| s.shader.hash.as_str());
-                crate::meshdrain::before(list, &mut self.mesh_drained, hashes);
-            }
             // SAFETY: an open list with everything set. List7 inherits DispatchMesh.
             unsafe { list.list7.DispatchMesh(x, 1, 1) };
             #[cfg(feature = "diagnostics")]
@@ -11051,6 +11055,12 @@ impl State {
             self.rect_indirect_cache = None;
         }
         list.note_gpu_work();
+        // `LARP_MESH_DRAIN`: the pipe drained between a listed program's
+        // executions too.
+        if exec_kind == MESH && parts.is_none() && crate::meshdrain::on() {
+            let hashes = p.stages.iter().map(|s| s.shader.hash.as_str());
+            crate::meshdrain::before_indirect(list, &mut self.mesh_drained, hashes, max);
+        }
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {
             self.op_text(format!("indirect kind {kind} max {max} at {arguments:#x}"), kind == DISPATCH)
@@ -11092,12 +11102,6 @@ impl State {
             }
             self.sent.forget(true, param);
         } else {
-            // `LARP_MESH_DRAIN`: the pipe drained between a listed program's
-            // executions too.
-            if exec_kind == MESH && crate::meshdrain::on() {
-                let hashes = p.stages.iter().map(|s| s.shader.hash.as_str());
-                crate::meshdrain::before_indirect(list, &mut self.mesh_drained, hashes, max);
-            }
             unsafe {
                 list.list.ExecuteIndirect(
                     signature,
